@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Car Tracker Map</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- MQTT.js (browser client) -->
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+
+  <style>
+    body { margin: 0; font-family: system-ui, Arial, sans-serif; }
+    #topbar {
+      position: fixed; top: 0; left: 0; right: 0; z-index: 1000;
+      background: rgba(255,255,255,0.92); backdrop-filter: blur(6px);
+      padding: 10px 12px; border-bottom: 1px solid #ddd;
+      display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+    }
+    #status { font-weight: 600; }
+    #map { height: calc(100vh - 56px); margin-top: 56px; }
+    .pill { padding: 4px 8px; border: 1px solid #ccc; border-radius: 999px; background: #fff; }
+    code { background: #f3f3f3; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+
+<body>
+  <div id="topbar">
+    <span id="status" class="pill">Status: <span id="statusText">disconnected</span></span>
+    <span class="pill">Topic: <code id="topicText"></code></span>
+    <span class="pill">Lat/Lon: <code id="latlonText">—</code></span>
+    <span class="pill">Speed: <code id="speedText">—</code></span>
+    <span class="pill">Time: <code id="timeText">—</code></span>
+  </div>
+
+  <div id="map"></div>
+
+<script>
+/**
+ * ========= CONFIG =========
+ * You MUST set these 4 values from EMQX "Connection Info" / "Access".
+ *
+ * Important:
+ *  - Use WSS (TLS) for browser pages.
+ *  - EMQX often uses port 8084 for WSS (or 8083 for WS). Check your deployment.
+ */
+
+// 1) WebSocket URL (examples):
+//    wss://YOUR_DEPLOYMENT_HOST:8084/mqtt
+//    wss://YOUR_DEPLOYMENT_HOST:8084/mqtt?clientid=web_map_001
+const EMQX_WSS_URL = "wss://lc0af102.ala.dedicated.aws.emqxcloud.com:8084/mqtt";
+
+// 2) MQTT credentials (create a READ-ONLY / limited user if possible)
+const MQTT_USERNAME = "car_tracker_read";
+const MQTT_PASSWORD = "peace8689";
+
+// 3) Topic your Pi publishes to
+const TOPIC = "vehicles/daughter_car/telemetry";
+
+// 4) Optional: only accept messages matching this device_id (leave "" to accept all)
+const DEVICE_ID_FILTER = "daughter_car_pi_tracker";
+
+/**
+ * ========= END CONFIG =========
+ */
+
+document.getElementById("topicText").textContent = TOPIC;
+
+const statusText = document.getElementById("statusText");
+const latlonText = document.getElementById("latlonText");
+const speedText = document.getElementById("speedText");
+const timeText = document.getElementById("timeText");
+
+// Map init (Reno-ish default view)
+const map = L.map("map").setView([39.5, -119.8], 11);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(map);
+
+let marker = L.marker([0,0]).addTo(map);
+let firstFix = true;
+
+// Throttle UI updates so it refreshes smoothly (prevents lockups)
+let lastUiUpdateMs = 0;
+const UI_THROTTLE_MS = 800;
+
+function setStatus(s) { statusText.textContent = s; }
+
+function safeNum(x) {
+  const n = Number(x);
+  return Number.isFinite(n) ? n : null;
+}
+
+function updateUiFromTelemetry(t) {
+  const now = Date.now();
+  if (now - lastUiUpdateMs < UI_THROTTLE_MS) return;
+  lastUiUpdateMs = now;
+
+  const lat = safeNum(t.lat);
+  const lon = safeNum(t.lon);
+  if (lat == null || lon == null) return;
+
+  latlonText.textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+
+  const spd = safeNum(t.speed_kmh);
+  speedText.textContent = (spd == null) ? "—" : `${spd.toFixed(1)} km/h`;
+
+  const ts = t.timestamp_utc || t.timestamp || null;
+  timeText.textContent = ts ? ts : "—";
+
+  marker.setLatLng([lat, lon]);
+
+  // Only auto-pan/zoom at first fix; after that keep user control
+  if (firstFix) {
+    map.setView([lat, lon], 15);
+    firstFix = false;
+  }
+}
+
+// Connect to EMQX via MQTT over WebSockets (TLS)
+const client = mqtt.connect(EMQX_WSS_URL, {
+  username: MQTT_USERNAME,
+  password: MQTT_PASSWORD,
+  // keepalive is seconds
+  keepalive: 30,
+  reconnectPeriod: 2000,     // auto reconnect every 2s
+  connectTimeout: 8000,
+  clean: true
+});
+
+client.on("connect", () => {
+  setStatus("connected");
+  client.subscribe(TOPIC, { qos: 0 }, (err) => {
+    if (err) setStatus("subscribe failed");
+  });
+});
+
+client.on("reconnect", () => setStatus("reconnecting..."));
+client.on("close", () => setStatus("disconnected"));
+client.on("offline", () => setStatus("offline"));
+client.on("error", (err) => {
+  console.log("MQTT error:", err);
+  setStatus("error (see console)");
+});
+
+client.on("message", (topic, payload) => {
+  try {
+    const txt = payload.toString("utf8");
+    const obj = JSON.parse(txt);
+
+    if (DEVICE_ID_FILTER && obj.device_id && obj.device_id !== DEVICE_ID_FILTER) {
+      return;
+    }
+
+    updateUiFromTelemetry(obj);
+  } catch (e) {
+    // ignore bad messages
+  }
+});
+</script>
+</body>
+</html>
